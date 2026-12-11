@@ -5915,13 +5915,14 @@ the paused state is fresh for each print.</p>
 <p>The pid_calibrate module is automatically loaded if a heater is defined
 in the config file.</p>
 <h4 id="pid_calibrate_1">PID_CALIBRATE<a class="headerlink" href="#pid_calibrate_1" title="Permanent link">&para;</a></h4>
-<p><code>PID_CALIBRATE HEATER=&lt;config_name&gt; TARGET=&lt;temperature&gt;
-[WRITE_FILE=1]</code>: Perform a PID calibration test. The specified heater
-will be enabled until the specified target temperature is reached, and
-then the heater will be turned off and on for several cycles. If the
-WRITE_FILE parameter is enabled, then the file /tmp/heattest.txt will
-be created with a log of all temperature samples taken during the
-test.</p>
+<p><code>PID_CALIBRATE HEATER=&lt;config_name&gt; TARGET=&lt;temperature&gt; [WRITE_FILE=1]
+[ALGORITHM=&lt;classic-zn|tyreus-luyben|no-overshoot|fast&gt;]</code>: Perform a PID
+calibration test. The specified heater will be enabled until the
+specified target temperature is reached, and then the heater will be
+turned off and on for several cycles. If the WRITE_FILE parameter is
+enabled, then the file /tmp/heattest.txt will be created with a log of
+all temperature samples taken during the test. The optional ALGORITHM
+parameter selects the PID tuning rule (<code>classic-zn</code> by default).</p>
 <h3 id="print_stats">[print_stats]<a class="headerlink" href="#print_stats" title="Permanent link">&para;</a></h3>
 <p>The print_stats module is automatically loaded.</p>
 <h4 id="set_print_stats_info">SET_PRINT_STATS_INFO<a class="headerlink" href="#set_print_stats_info" title="Permanent link">&para;</a></h4>
