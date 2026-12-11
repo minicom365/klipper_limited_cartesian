@@ -1,11 +1,13 @@
+# -*- coding: utf-8 -*-
 # Calibration of heater PID settings
 #
 # Copyright (C) 2016-2018  Kevin O'Connor <kevin@koconnor.net>
 #
 # This file may be distributed under the terms of the GNU GPLv3 license.
-# Architecture Spec: Extends PID autotuning with selectable ALGORITHM
-# parameters (classic-zn, tyreus-luyben, no-overshoot, fast) while
-# defaulting to classic-zn for upstream compatibility.
+# [EN] Architecture Spec: Table-driven PID autotuning (PID_ALGORITHMS) with
+# pre-heating gcmd validation, avoiding duplicate Ziegler-Nichols fallbacks.
+# [KO] 아키텍처 명세: 중복 Ziegler-Nichols 폴백을 배제한 계수 테이블(PID_ALGORITHMS) 및
+# 히터 가열 전 선행 파라미터 검증 구조.
 import math, logging
 from . import heaters
 
@@ -40,15 +42,19 @@ class PIDCalibrate:
             targets = [gcmd.get_float('TARGET')]
 
         write_file = gcmd.get_int('WRITE_FILE', 0)
+        algo = gcmd.get('ALGORITHM', 'classic-zn').strip().lower()
+        if algo not in PID_ALGORITHMS:
+            raise gcmd.error(
+                "Unknown ALGORITHM '%s' (valid: %s)"
+                % (algo, ', '.join(sorted(PID_ALGORITHMS.keys()))))
         pheaters = self.printer.lookup_object('heaters')
         heater = pheaters.lookup_heater(heater_name)
         self.printer.lookup_object('toolhead').get_last_move_time()
 
         results = []
-        algo = gcmd.get('ALGORITHM', 'classic-zn').strip().lower()
 
         for target in targets:
-            calibrate = ControlAutoTune(heater, target)
+            calibrate = ControlAutoTune(heater, target, algo)
             old_control = heater.set_control(calibrate)
             try:
                 pheaters.set_temperature(heater, target, True)
@@ -61,7 +67,7 @@ class PIDCalibrate:
             if calibrate.check_busy(0., 0.):
                 raise gcmd.error("pid_calibrate interrupted")
 
-            Kp, Ki, Kd = calibrate.calc_final_pid(algo)
+            Kp, Ki, Kd = calibrate.calc_final_pid()
             results.append((target, Kp, Ki, Kd))
 
         # Store results for SAVE_CONFIG
@@ -107,11 +113,20 @@ class PIDCalibrate:
 
 TUNE_PID_DELTA = 2.5
 
+# (Kp factor, Ti factor, Td factor) relative to (Ku, Tu)
+PID_ALGORITHMS = {
+    'classic-zn': (0.6, 0.5, 0.125),        # Original 1942 Ziegler-Nichols
+    'tyreus-luyben': (0.31, 2.2, 1. / 6.3), # Conservative, low overshoot
+    'no-overshoot': (0.2, 0.5, 0.33),       # Pesen no-overshoot
+    'fast': (1.5, 0.4, 0.04),               # Fast response (high Kp, low Td)
+}
+
 class ControlAutoTune:
-    def __init__(self, heater, target):
+    def __init__(self, heater, target, algo='classic-zn'):
         self.heater = heater
         self.heater_max_power = heater.get_max_power()
         self.calibrate_temp = target
+        self.algo = algo
         # Heating control
         self.heating = False
         self.peak = 0.
@@ -167,7 +182,7 @@ class ControlAutoTune:
         if len(self.peaks) < 4:
             return
         self.calc_pid(len(self.peaks)-1)
-    def calc_pid(self, pos, algo='classic-zn'):
+    def calc_pid(self, pos):
         temp_diff = self.peaks[pos][1] - self.peaks[pos-1][1]
         time_diff = self.peaks[pos][0] - self.peaks[pos-2][0]
         # Use Astrom-Hagglund method to estimate Ku and Tu
@@ -175,45 +190,23 @@ class ControlAutoTune:
         power_amplitude = .5 * self.heater_max_power
         Ku = 4. * power_amplitude / (math.pi * amplitude)
         Tu = time_diff
-
-        if algo == 'classic-zn':
-            # Original 1942 Ziegler-Nichols (25% Overshoot)
-            Ti = 0.5 * Tu
-            Td = 0.125 * Tu
-            Kp = 0.6 * Ku * heaters.PID_PARAM_BASE
-        elif algo == 'tyreus-luyben':
-            # Tyreus-Luyben (Conservative, zero overshoot)
-            Ti = 2.2 * Tu
-            Td = Tu / 6.3
-            Kp = 0.31 * Ku * heaters.PID_PARAM_BASE
-        elif algo == 'no-overshoot':
-            # Pesen No-Overshoot method
-            Ti = 0.5 * Tu
-            Td = 0.33 * Tu
-            Kp = 0.2 * Ku * heaters.PID_PARAM_BASE
-        elif algo == 'fast':
-            # Fast response tuning (High Kp, low Td)
-            Ti = 0.4 * Tu
-            Td = 0.04 * Tu
-            Kp = 1.5 * Ku * heaters.PID_PARAM_BASE
-        else:
-            # Default to Ziegler-Nichols
-            Ti = 0.5 * Tu
-            Td = 0.125 * Tu
-            Kp = 0.6 * Ku * heaters.PID_PARAM_BASE
-
+        # Generate PID parameters using selected tuning algorithm
+        kp_factor, ti_factor, td_factor = PID_ALGORITHMS[self.algo]
+        Ti = ti_factor * Tu
+        Td = td_factor * Tu
+        Kp = kp_factor * Ku * heaters.PID_PARAM_BASE
         Ki = Kp / Ti
         Kd = Kp * Td
         logging.info("Autotune (%s): raw=%f/%f Ku=%f Tu=%f  Kp=%f Ki=%f Kd=%f",
-                     algo, temp_diff, self.heater_max_power, Ku, Tu,
+                     self.algo, temp_diff, self.heater_max_power, Ku, Tu,
                      Kp, Ki, Kd)
         return Kp, Ki, Kd
 
-    def calc_final_pid(self, algo='classic-zn'):
+    def calc_final_pid(self):
         cycle_times = [(self.peaks[pos][0] - self.peaks[pos-2][0], pos)
                        for pos in range(4, len(self.peaks))]
         midpoint_pos = sorted(cycle_times)[len(cycle_times)//2][1]
-        return self.calc_pid(midpoint_pos, algo)
+        return self.calc_pid(midpoint_pos)
     # Offline analysis helper
     def write_file(self, filename):
         pwm = ["pwm: %.3f %.3f" % (time, value)
