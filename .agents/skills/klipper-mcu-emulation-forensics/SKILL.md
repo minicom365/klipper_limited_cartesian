@@ -1,18 +1,20 @@
 ---
 name: klipper-mcu-emulation-forensics
 description: >-
-  Hardware-in-the-loop (HIL) debugging and root-cause forensics for Klipper 3D
-  printer firmware using external MCU emulators (Renode/QEMU), official board
-  schematics, and component datasheets. Covers klippy-to-MCU PTY serialqueue
-  bridging, Cortex-M armcm_timer SysTick one-shot silicon pipeline hooks,
-  DWT/RCC/ADC PythonPeripherals, PID derivative-kick settling, microsecond GPIO
-  ODR/BSRR waveform reconstruction, I2C busy-wait mcu_awake profiling, and
-  power/acoustic transducer localization. Use when debugging Klipper MCU pin
-  states, heater/fan PWM edge anomalies, timer shutdowns, or board-level noise.
+  Hardware-in-the-loop (HIL) debugging, zero-hardware serial-dump protocol
+  equivalence (`parsedump.py` / `MESSAGE_MAX <= 64` / virtual peripheral FSM),
+  and root-cause forensics for Klipper 3D printer firmware using external MCU
+  emulators (Renode/QEMU), official board schematics, and component datasheets.
+  Covers klippy-to-MCU PTY serialqueue bridging, offline dictionary serial-dump
+  0-diff regression and cross-bus setup/hold silicon verification, Cortex-M
+  armcm_timer SysTick one-shot silicon pipeline hooks, DWT/RCC/ADC
+  PythonPeripherals, PID derivative-kick settling, microsecond GPIO ODR/BSRR
+  waveform reconstruction, I2C busy-wait mcu_awake profiling, and power/acoustic
+  transducer localization.
 license: GPL-3.0-or-later
 compatibility: Python 3.9+, uv, arm-none-eabi-binutils, Renode 1.14+ (Linux/WSL/macOS)
 metadata:
-  version: 1.1.0
+  version: 1.2.0
   domain: klipper-3d-printing
 ---
 
@@ -85,13 +87,17 @@ All automation subcommands live in [`scripts/klipper_hil_cli.py`](./scripts/klip
 | `fetch-datasheet` | Rate-limited (`1.0 req/s`) component datasheet/schematic fetcher with `RateLimitError` and retry backoff. | `--url`, `--dest`, `--limit`, `--output` |
 | `sanitize-audit` | Audits files for leaked OS usernames, hostnames, emails, session UUIDs, and hardware `--deny-terms`. | `--target`, `--limit`, `--output` (optional `--deny-terms`) |
 | `audit-pr-markdown` | Validates PR/comment markdown files against PowerShell backtick corruption (`\ident\`), `0x00` NUL truncation, BOM, and unbalanced code fences. | `--target`, `--limit`, `--output` |
+| `verify-serial-dump` | Validates `klippy.py -o <serial.bin>` raw frames (`CRC-16`, `MESSAGE_MAX <= 64`, length variance), `0-diff` baseline regression, and cross-bus `VirtualHD44780U` setup/hold silicon state equivalence. | `--dict`, `--serial-bin`, `--limit`, `--output` (optional `--baseline-bin`, `--cmd-filter`, `--sim`) |
 
 ## Workflow
 
-### 1. Baseline Commit & Upstream Confounder Isolation
-- Checkout the exact Klipper commit SHA from the date the issue was observed in an isolated `git worktree`.
-- Diff `klippy/extras/heaters.py`, `src/gpiocmds.c`, `src/pwmcmds.c`, `src/generic/armcm_timer.c`, and `src/stm32/` against `origin/master` to separate unrelated upstream changes.
-- Test unpatched vs. minimally patched `klippy` against the **identical** compiled `out/klipper.elf` binary.
+### 1. Baseline Commit, Dual-Python CI & Zero-Hardware Serial-Dump Equivalence
+- Checkout the exact Klipper commit SHA from the date the issue was observed in an isolated `git worktree`, and diff target files against `origin/master`.
+- Verify every individual commit in a multi-commit PR passes `./scripts/check_whitespace.py` and **both Python 2.7 (`python2-env`, PEP-263 `# -*- coding: utf-8 -*-`, no `typing`/type annotations/`list.clear()`) and Python 3** `klippy/klippy.py --import-test`.
+- **Before launching full ISA emulation**, if the change refactors `klippy/extras/**` or adds a bus transport variant (`I2C`/`SPI`/parallel) without physical hardware on hand, execute the 5-layer offline protocol proof in [`references/parsedump-protocol-equivalence.md`](./references/parsedump-protocol-equivalence.md) via `verify-serial-dump`:
+  - Assert `0` command diffs (`wire_stream_identical == true`) against `origin/master` across existing `config/*.cfg` printer definitions.
+  - Assert `0 < packet_bytes <= 64` (`MESSAGE_MAX = 64`) on 100% of raw `msgproto` frames and verify setup/hold edge invariants + target DDRAM/CGRAM/register equivalence across buses.
+- When the defect involves C firmware (`src/`), hardware timers, interrupts, or analog/acoustic physics, proceed to Steps 2–5 below using an **identical** compiled `out/klipper.elf` binary.
 
 ### 2. Build Untouched `klipper.elf` for Direct Boot & Hardware UART (`CONFIG_SERIAL=y`)
 - Even if the physical printer board uses USB CDC (`CONFIG_USBSERIAL=y`) and a bootloader (`0x08002000` / `0x08007000`), configure `CONFIG_LOW_LEVEL_OPTIONS=y`, **`CONFIG_STM32_FLASH_START_0000=y`** (or match `sysbus.cpu VectorTableOffset` to `resolve-armcm-hooks`'s `vector_table_offset`), and **`CONFIG_SERIAL=y`** on `USART1`/`USART2`/`USART3` (`250000` baud). Omitting `FLASH_START_0000` while booting at `0x08000000` halts Cortex-M reset (`PC and SP are equal to zero`) with misleading `usart1: receiver is not enabled` logs.
