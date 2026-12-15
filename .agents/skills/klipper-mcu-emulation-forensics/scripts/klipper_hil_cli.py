@@ -1,12 +1,14 @@
-# [EN] Implements the Klipper-specific HIL emulation CLI toolkit (LTO-aware armcm_timer.c SysTick PC hook resolver, Klipper 3-point thermistor ADC synthesizer, microsecond GPIO ODR/BSRR trace analyzer with variance, klippy.log Stats mcu_awake/PWM profiler, IAC-safe Renode monitor client, rate-limited datasheet fetcher, and Pillar-8 sanitization auditor) using Python 3 stdlib only.
-# [KO] 클리퍼 전용 HIL 에뮬레이션 CLI 도구 모음(LTO 인라이닝 대응 armcm_timer.c SysTick PC 훅 자동 추출기, 3점 서미스터 역산 ADC 생성기, 분산 포함 마이크로초 GPIO 파형 분석기, klippy.log Stats mcu_awake/PWM 프로파일러, IAC 안전 모니터 클라이언트, 속도 제한 데이터시트 수집기, 동적 살균 감사기)을 외부 의존성 배제를 위해 파이썬 3 표준 라이브러리만으로 구현한다.
+# [EN] Implements the Klipper-specific HIL emulation & offline serial-dump verification CLI toolkit (LTO-aware armcm_timer.c SysTick PC hook resolver, Klipper 3-point thermistor ADC synthesizer, microsecond GPIO ODR/BSRR trace analyzer with variance, klippy.log Stats mcu_awake/PWM profiler, msgproto/parsedump MESSAGE_MAX<=64 & virtual HD44780U cross-bus silicon verifier, IAC-safe Renode monitor client, rate-limited datasheet fetcher, and Pillar-8 sanitization auditor) using Python 3 stdlib only.
+# [KO] 클리퍼 전용 HIL 에뮬레이션 및 오프라인 시리얼 덤프 검증 CLI 도구 모음(LTO 인라이닝 대응 armcm_timer.c SysTick PC 훅 자동 추출기, 3점 서미스터 역산 ADC 생성기, 분산 포함 마이크로초 GPIO 파형 분석기, klippy.log Stats mcu_awake/PWM 프로파일러, msgproto/parsedump 패킷 프레임 및 가상 HD44780U 교차 버스 실리콘 동치 검증기, IAC 안전 모니터 클라이언트, 속도 제한 데이터시트 수집기, 동적 살균 감사기)을 외부 의존성 배제를 위해 파이썬 3 표준 라이브러리만으로 구현한다.
 
 """Klipper MCU HIL Emulation & Hardware Forensics CLI utility."""
 
 from __future__ import annotations
 
 import argparse
+import ast
 import getpass
+import hashlib
 import json
 import math
 from pathlib import Path
@@ -966,6 +968,343 @@ def audit_pr_markdown(target_path: str, limit: int) -> tuple[dict[str, Any], int
     return report, (0 if len(findings) == 0 else 1)
 
 
+class VirtualHD44780U:
+    """Cycle-accurate Hitachi HD44780U controller state machine for cross-bus equivalence verification."""
+
+    def __init__(self, warm_4bit: bool = False, misaligned_nibble: bool = False) -> None:
+        self.is_4bit = bool(warm_4bit)
+        self.pending_hi: int | None = 0x00 if (warm_4bit and misaligned_nibble) else None
+        self.ddram = bytearray([0x20] * 128)
+        self.cgram = bytearray(64)
+        self.ac = 0
+        self.in_cgram = False
+        self.entry_inc = 1
+        self.display_on = False
+        self.cursor_on = False
+        self.blink_on = False
+        self.two_line = False
+        self.font_5x10 = False
+        self.exec_log: list[tuple[int, int]] = []
+
+    def latch_nibble_falling_e(self, rs: int, rw: int, d7_d4: int) -> None:
+        if rw != 0:
+            raise ValueError(f"HD44780 RW pin must remain 0 (write-only), got {rw}")
+        nib = d7_d4 & 0x0F
+        if not self.is_4bit:
+            self._exec_byte(rs, nib << 4)
+        elif self.pending_hi is None:
+            self.pending_hi = nib
+        else:
+            full = (self.pending_hi << 4) | nib
+            self.pending_hi = None
+            self._exec_byte(rs, full)
+
+    def _exec_byte(self, rs: int, val: int) -> None:
+        val &= 0xFF
+        self.exec_log.append((int(bool(rs)), val))
+        if rs:
+            if self.in_cgram:
+                self.cgram[self.ac & 0x3F] = val
+                self.ac = (self.ac + self.entry_inc) & 0x3F
+            else:
+                self.ddram[self.ac & 0x7F] = val
+                self.ac = (self.ac + self.entry_inc) & 0x7F
+            return
+        if val & 0x80:
+            self.in_cgram = False
+            self.ac = val & 0x7F
+        elif val & 0x40:
+            self.in_cgram = True
+            self.ac = val & 0x3F
+        elif val & 0x20:
+            self.is_4bit = not bool(val & 0x10)
+            if not self.is_4bit:
+                self.pending_hi = None
+            self.two_line = bool(val & 0x08)
+            self.font_5x10 = bool(val & 0x04)
+        elif val & 0x10:
+            pass
+        elif val & 0x08:
+            self.display_on = bool(val & 0x04)
+            self.cursor_on = bool(val & 0x02)
+            self.blink_on = bool(val & 0x01)
+        elif val & 0x04:
+            self.entry_inc = 1 if (val & 0x02) else -1
+        elif val & 0x02:
+            self.in_cgram = False
+            self.ac = 0
+        elif val & 0x01:
+            self.ddram[:] = b" " * 128
+            self.in_cgram = False
+            self.ac = 0
+
+    def render_lines(self, line_length: int = 20) -> list[str]:
+        rows = [
+            self.ddram[0x00 : 0x00 + line_length],
+            self.ddram[0x40 : 0x40 + line_length],
+            self.ddram[0x00 + line_length : 0x00 + 2 * line_length],
+            self.ddram[0x40 + line_length : 0x40 + 2 * line_length],
+        ]
+        return [bytes(r).decode("latin1") for r in rows]
+
+
+def _replay_hd44780_commands(
+    commands: list[str], line_length: int, warm_4bit: bool = False, misaligned: bool = False
+) -> dict[str, Any]:
+    chip = VirtualHD44780U(warm_4bit=warm_4bit, misaligned_nibble=misaligned)
+    bus_kinds: set[str] = set()
+    spi_prev = [0, 0, 0]  # e, rs, nib
+    i2c_prev = [0, 0, 0]  # e, rs, nib
+    max_bus_payload = 0
+    bus_transfers = 0
+
+    for ln in commands:
+        if ln.startswith("hd44780_send_cmds ") and "cmds=" in ln:
+            bus_kinds.add("parallel")
+            payload = bytes(bytearray(ast.literal_eval(ln.split("cmds=", 1)[1])))
+            bus_transfers += 1
+            max_bus_payload = max(max_bus_payload, len(payload))
+            for b in payload:
+                chip.latch_nibble_falling_e(0, 0, (b >> 4) & 0x0F)
+                chip.latch_nibble_falling_e(0, 0, b & 0x0F)
+        elif ln.startswith("hd44780_send_data ") and "data=" in ln:
+            bus_kinds.add("parallel")
+            payload = bytes(bytearray(ast.literal_eval(ln.split("data=", 1)[1])))
+            bus_transfers += 1
+            max_bus_payload = max(max_bus_payload, len(payload))
+            for b in payload:
+                chip.latch_nibble_falling_e(1, 0, (b >> 4) & 0x0F)
+                chip.latch_nibble_falling_e(1, 0, b & 0x0F)
+        elif (ln.startswith("spi_send ") or ln.startswith("spi_transfer ")) and "data=" in ln:
+            bus_kinds.add("spi_74hc595")
+            raw_part = ln.split("data=", 1)[1]
+            payload = bytes(bytearray(ast.literal_eval(raw_part)))
+            bus_transfers += 1
+            max_bus_payload = max(max_bus_payload, len(payload))
+            if len(payload) != 1:
+                raise ValueError(f"74HC595 latch_pin requires 1 byte per spi_send CS strobe, got {len(payload)}")
+            b = payload[0]
+            rs = (b >> 1) & 0x01
+            e = (b >> 3) & 0x01
+            nib = (b >> 4) & 0x0F
+            if e == 0 and spi_prev[0] == 1:
+                if rs != spi_prev[1] or nib != spi_prev[2]:
+                    raise ValueError(
+                        f"SPI 74HC595 hold violation on falling E: prev=({spi_prev[1]},{spi_prev[2]:#x}) cur=({rs},{nib:#x})"
+                    )
+                chip.latch_nibble_falling_e(rs, 0, nib)
+            spi_prev = [e, rs, nib]
+        elif (ln.startswith("i2c_transfer ") and "write=" in ln) or (ln.startswith("i2c_write ") and "data=" in ln):
+            bus_kinds.add("i2c_pcf8574")
+            if "write=" in ln:
+                raw_part = ln.split("write=", 1)[1].rsplit(" read_len=", 1)[0]
+            else:
+                raw_part = ln.split("data=", 1)[1]
+            payload = bytes(bytearray(ast.literal_eval(raw_part)))
+            bus_transfers += 1
+            max_bus_payload = max(max_bus_payload, len(payload))
+            if not (1 <= len(payload) <= 36):
+                raise ValueError(f"PCF8574 I2C chunk length {len(payload)} exceeds safe 36-byte (MESSAGE_MAX<=64) limit")
+            for b in payload:
+                rs = b & 0x01
+                rw = (b >> 1) & 0x01
+                e = (b >> 2) & 0x01
+                bl = (b >> 3) & 0x01
+                nib = (b >> 4) & 0x0F
+                if rw != 0:
+                    raise ValueError(f"PCF8574 RW bit (P1) must stay 0 on every byte, got {b:#04x}")
+                if bl != 1:
+                    raise ValueError(f"PCF8574 Backlight bit (P3) must stay 1 on every byte, got {b:#04x}")
+                if e == 1 and i2c_prev[0] == 0:
+                    if rs != i2c_prev[1] or nib != i2c_prev[2]:
+                        raise ValueError(
+                            f"PCF8574 setup violation on rising E: prev=({i2c_prev[1]},{i2c_prev[2]:#x}) cur=({rs},{nib:#x})"
+                        )
+                elif e == 0 and i2c_prev[0] == 1:
+                    if rs != i2c_prev[1] or nib != i2c_prev[2]:
+                        raise ValueError(
+                            f"PCF8574 hold violation on falling E: prev=({i2c_prev[1]},{i2c_prev[2]:#x}) cur=({rs},{nib:#x})"
+                        )
+                    chip.latch_nibble_falling_e(rs, rw, nib)
+                i2c_prev = [e, rs, nib]
+
+    return {
+        "detected_buses": sorted(bus_kinds),
+        "bus_transfers": bus_transfers,
+        "max_bus_payload_bytes": max_bus_payload,
+        "is_4bit": chip.is_4bit,
+        "pending_nibble_clean": chip.pending_hi is None,
+        "display_on": chip.display_on,
+        "executed_bytes": len(chip.exec_log),
+        "ddram_sha256": hashlib.sha256(bytes(chip.ddram)).hexdigest(),
+        "cgram_sha256": hashlib.sha256(bytes(chip.cgram)).hexdigest(),
+        "exec_log_sha256": hashlib.sha256(json.dumps(chip.exec_log).encode("utf-8")).hexdigest(),
+        "rendered_rows": chip.render_lines(line_length),
+    }
+
+
+def _decode_klipper_serial_bin(
+    mp: Any, bin_path: Path, cmd_regex: re.Pattern[str] | None, limit: int
+) -> dict[str, Any]:
+    raw = bytearray(bin_path.read_bytes())
+    pos = 0
+    pkt_lengths: list[int] = []
+    commands: list[str] = []
+    truncated = False
+    max_frame_exceeded = 0
+
+    while pos < len(raw):
+        pkt_len = mp.check_packet(raw[pos:])
+        if pkt_len <= 0:
+            raise ValueError(f"Malformed or CRC-invalid Klipper serial packet in {bin_path} at byte offset {pos} (code={pkt_len})")
+        if pkt_len > 64:
+            max_frame_exceeded += 1
+            raise ValueError(f"Serial packet length {pkt_len} exceeds MESSAGE_MAX (64) in {bin_path} at offset {pos}")
+        pkt_lengths.append(int(pkt_len))
+        msgs = mp.dump(raw[pos : pos + pkt_len])
+        for msg in msgs[1:]:
+            if cmd_regex is None or cmd_regex.search(msg):
+                if len(commands) < limit:
+                    commands.append(msg)
+                else:
+                    truncated = True
+        pos += pkt_len
+
+    length_stats = {
+        "packet_count": len(pkt_lengths),
+        "total_bytes": len(raw),
+        "min_packet_bytes": min(pkt_lengths) if pkt_lengths else 0,
+        "max_packet_bytes": max(pkt_lengths) if pkt_lengths else 0,
+        "mean_packet_bytes": round(statistics.fmean(pkt_lengths), 4) if pkt_lengths else 0.0,
+        "packet_bytes_variance": round(statistics.pvariance(pkt_lengths), 4) if len(pkt_lengths) >= 2 else 0.0,
+        "message_max_violations": max_frame_exceeded,
+    }
+    digest = hashlib.sha256("\n".join(commands).encode("utf-8")).hexdigest()
+    return {
+        "framing": length_stats,
+        "command_count": len(commands),
+        "truncated_by_limit": truncated,
+        "commands_sha256": digest,
+        "commands": commands,
+    }
+
+
+def verify_serial_dump(
+    dict_path_str: str,
+    serial_bin_str: str,
+    baseline_bin_str: str,
+    cmd_filter: str,
+    sim_mode: str,
+    line_length: int,
+    klippy_dir_str: str,
+    limit: int,
+) -> tuple[dict[str, Any], int]:
+    """Validate raw klippy -o serial dumps (CRC-16, MESSAGE_MAX<=64, 0-diff baseline, and virtual silicon FSM)."""
+    if limit <= 0:
+        raise ValueError("--limit must be a positive integer")
+
+    dict_path = Path(dict_path_str).expanduser().resolve()
+    serial_bin = Path(serial_bin_str).expanduser().resolve()
+    if not dict_path.is_file():
+        raise FileNotFoundError(f"MCU dictionary not found: {dict_path}")
+    if not serial_bin.is_file():
+        raise FileNotFoundError(f"Serial binary dump not found: {serial_bin}")
+
+    if klippy_dir_str:
+        klippy_dir = Path(klippy_dir_str).expanduser().resolve()
+    else:
+        klippy_dir = SCRIPT_DIR.parents[3] / "klippy"
+    if not (klippy_dir / "msgproto.py").is_file():
+        raise FileNotFoundError(f"Could not locate klippy/msgproto.py at {klippy_dir}; pass --klippy-dir explicitly")
+
+    if str(klippy_dir) not in sys.path:
+        sys.path.insert(0, str(klippy_dir))
+    import msgproto  # type: ignore[import-not-found]
+
+    raw_dict = dict_path.read_bytes()
+    is_compressed = not raw_dict.lstrip().startswith(b"{")
+    mp = msgproto.MessageParser()
+    mp.process_identify(raw_dict, decompress=is_compressed)
+
+    cmd_regex = re.compile(cmd_filter) if cmd_filter else None
+    target_decoded = _decode_klipper_serial_bin(mp, serial_bin, cmd_regex, limit)
+
+    exit_code = 0
+    report: dict[str, Any] = {
+        "status": "PASS",
+        "dict": str(dict_path),
+        "serial_bin": str(serial_bin),
+        "cmd_filter": cmd_filter or None,
+        "framing": target_decoded["framing"],
+        "command_count": target_decoded["command_count"],
+        "truncated_by_limit": target_decoded["truncated_by_limit"],
+        "commands_sha256": target_decoded["commands_sha256"],
+    }
+
+    base_decoded: dict[str, Any] | None = None
+    if baseline_bin_str:
+        baseline_bin = Path(baseline_bin_str).expanduser().resolve()
+        if not baseline_bin.is_file():
+            raise FileNotFoundError(f"Baseline serial dump not found: {baseline_bin}")
+        base_decoded = _decode_klipper_serial_bin(mp, baseline_bin, cmd_regex, limit)
+        cmds_a = base_decoded["commands"]
+        cmds_b = target_decoded["commands"]
+        max_len = max(len(cmds_a), len(cmds_b))
+        matches = sum(1 for a, b in zip(cmds_a, cmds_b) if a == b)
+        first_diff: dict[str, Any] | None = None
+        for idx in range(max_len):
+            va = cmds_a[idx] if idx < len(cmds_a) else "<EOF>"
+            vb = cmds_b[idx] if idx < len(cmds_b) else "<EOF>"
+            if va != vb:
+                first_diff = {"index": idx, "baseline": va, "candidate": vb}
+                break
+        wire_exact = (first_diff is None) and (base_decoded["commands_sha256"] == target_decoded["commands_sha256"])
+        report["baseline_comparison"] = {
+            "baseline_bin": str(baseline_bin),
+            "baseline_command_count": base_decoded["command_count"],
+            "baseline_commands_sha256": base_decoded["commands_sha256"],
+            "wire_stream_identical": wire_exact,
+            "command_match_accuracy": round(matches / max_len, 6) if max_len > 0 else 1.0,
+            "first_diff": first_diff,
+        }
+        if sim_mode == "none" and not wire_exact:
+            exit_code = 1
+
+    if sim_mode == "hd44780":
+        cold_sim = _replay_hd44780_commands(target_decoded["commands"], line_length, warm_4bit=False, misaligned=False)
+        warm_sim = _replay_hd44780_commands(target_decoded["commands"], line_length, warm_4bit=True, misaligned=False)
+        sim_block: dict[str, Any] = {
+            "simulator": "VirtualHD44780U",
+            "line_length": line_length,
+            "cold_8bit_boot": cold_sim,
+            "warm_4bit_boot": warm_sim,
+        }
+        if not cold_sim["pending_nibble_clean"] or not warm_sim["pending_nibble_clean"]:
+            exit_code = 1
+        if base_decoded is not None:
+            base_cold = _replay_hd44780_commands(base_decoded["commands"], line_length, warm_4bit=False, misaligned=False)
+            silicon_equal = (
+                base_cold["ddram_sha256"] == cold_sim["ddram_sha256"]
+                and base_cold["cgram_sha256"] == cold_sim["cgram_sha256"]
+                and base_cold["exec_log_sha256"] == cold_sim["exec_log_sha256"]
+            )
+            sim_block["cross_bus_baseline_equivalence"] = {
+                "baseline_buses": base_cold["detected_buses"],
+                "candidate_buses": cold_sim["detected_buses"],
+                "ddram_identical": base_cold["ddram_sha256"] == cold_sim["ddram_sha256"],
+                "cgram_identical": base_cold["cgram_sha256"] == cold_sim["cgram_sha256"],
+                "exec_log_identical": base_cold["exec_log_sha256"] == cold_sim["exec_log_sha256"],
+                "silicon_state_equivalent": silicon_equal,
+            }
+            if not silicon_equal:
+                exit_code = 1
+        report["virtual_silicon"] = sim_block
+
+    if exit_code != 0:
+        report["status"] = "FAIL"
+    return report, exit_code
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description="Klipper MCU Emulation & Hardware Schematic Forensics CLI (stdlib-only)"
@@ -1026,6 +1365,20 @@ def build_parser() -> argparse.ArgumentParser:
     p_prmd.add_argument("--target", required=True, help="Markdown file or directory path to validate")
     p_prmd.add_argument("--limit", type=int, required=True, help="Maximum findings to record")
     p_prmd.add_argument("--output", required=True, help="Output JSON audit report path")
+
+    p_dump = sub.add_parser(
+        "verify-serial-dump",
+        help="Validate klippy -o serial binary dumps (CRC-16, MESSAGE_MAX<=64, 0-diff baseline, VirtualHD44780U FSM)",
+    )
+    p_dump.add_argument("--dict", required=True, help="Path to compiled MCU .dict file")
+    p_dump.add_argument("--serial-bin", required=True, help="Path to candidate klippy -o serial binary output")
+    p_dump.add_argument("--baseline-bin", default="", help="Optional baseline klippy -o serial binary for 0-diff / cross-bus comparison")
+    p_dump.add_argument("--cmd-filter", default="", help="Optional regex filter on decoded MCU command lines")
+    p_dump.add_argument("--sim", choices=["none", "hd44780"], default="none", help="Optional virtual target silicon simulator")
+    p_dump.add_argument("--line-length", type=int, choices=[16, 20], default=20, help="HD44780 line length when --sim hd44780")
+    p_dump.add_argument("--klippy-dir", default="", help="Optional explicit path to klippy/ directory containing msgproto.py")
+    p_dump.add_argument("--limit", type=int, required=True, help="Maximum decoded MCU commands to retain")
+    p_dump.add_argument("--output", required=True, help="Output JSON verification report path")
 
     return parser
 
@@ -1091,6 +1444,24 @@ def main() -> None:
             if exit_code != 0:
                 print(
                     f"PR markdown audit FAILED with {report['total_findings']} finding(s). Inspect {args.output}.",
+                    file=sys.stderr,
+                )
+                sys.exit(exit_code)
+        elif args.command == "verify-serial-dump":
+            report, exit_code = verify_serial_dump(
+                args.dict,
+                args.serial_bin,
+                args.baseline_bin,
+                args.cmd_filter,
+                args.sim,
+                args.line_length,
+                args.klippy_dir,
+                args.limit,
+            )
+            write_json_output(report, args.output)
+            if exit_code != 0:
+                print(
+                    f"Serial dump verification FAILED (status={report['status']}). Inspect {args.output}.",
                     file=sys.stderr,
                 )
                 sys.exit(exit_code)
